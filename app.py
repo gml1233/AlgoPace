@@ -266,6 +266,9 @@ def generate_animation(
     langfuse_user_id=None,
     langfuse_session_id=None,
     render_quality: str = "l",
+    algorithm_code: str = "",
+    input_case: str = "",
+    duration_limit: float = 90.0,
     progress=gr.Progress(),
 ):
     """
@@ -363,6 +366,9 @@ def generate_animation(
         langfuse_user_id=(langfuse_user_id or "").strip() or None,
         subtitle_style=subtitle_style,
         render_quality=render_quality,
+        algorithm_code=(algorithm_code or "").strip() or None,
+        input_case=(input_case or "").strip() or None,
+        duration_limit=float(duration_limit) if duration_limit else None,
     )
 
     # 判断结果
@@ -1234,6 +1240,33 @@ with gr.Blocks(title="AlgoT2V") as demo:
                         type="filepath"
                     )
 
+                    # ========== 执行跟踪与 Beat 教学模式（可选） ==========
+                    with gr.Accordion("🧬 代码执行跟踪与 Beat 教学模式（可选）", open=False):
+                        gr.Markdown(
+                            "填入 Python 算法代码、输入用例与时长上限后，将自动启用 **AST 静态分析 → "
+                            "按需插桩沙箱执行（表1/表2）→ 层级步骤划分（表3）→ Beat 讲解与代码高亮规划（表4）** "
+                            "的精确跟踪流水线。"
+                        )
+                        algo_code_input = gr.Code(
+                            label="算法源码 (Python)",
+                            language="python",
+                            lines=10,
+                            interactive=True,
+                            value="",
+                        )
+                        algo_input_case = gr.Textbox(
+                            label="输入用例 / Input Test Case",
+                            placeholder='例如: {"a": [3, 7, 5]} 或 [3, 7, 5] 或 head = build_list([1, 2, 3]), target = 2, val = 99',
+                            lines=2,
+                        )
+                        algo_duration_limit = gr.Slider(
+                            minimum=30,
+                            maximum=240,
+                            value=90,
+                            step=5,
+                            label="目标时长上限（秒）/ Duration Limit (sec)",
+                        )
+
                     # ========== 知识材料梳理 Agent ==========
                     with gr.Accordion("📝 知识材料梳理 / Curate Raw Materials", open=False):
                         gr.Markdown(
@@ -1585,6 +1618,9 @@ with gr.Blocks(title="AlgoT2V") as demo:
             langfuse_user_id,
             langfuse_session_id,
             generate_quality,
+            algo_code_input,
+            algo_input_case,
+            algo_duration_limit,
         ],
         outputs=[video_output, manim_code_editor, srt_editor, scene_durations_state],
     )

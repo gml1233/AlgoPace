@@ -11,12 +11,15 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
 from agents.base import BaseAgent
+from agents.algorithm_models import AlgorithmAnalysisTable, AlgorithmExplanationTable
 from agents.concept_interpreter import ConceptAnalysis, SubConcept
+from agents.explanation_planner import build_scene_plan_from_beats
 from agents.manim_models import (
     ScenePlan, SceneAction, ManimSceneCode, RenderResult,
     AnimationResult, AnimationConfig, AnimationMetadata
 )
 from rendering.manim_renderer import ManimRenderer
+from tools.beat_validator import validate_manim_against_beats
 from tools.manim_linter import lint_manim_code
 from config import settings
 
@@ -105,6 +108,8 @@ class ManimAgent(BaseAgent):
         self._cached_visual_contract: Optional[Dict[str, Any]] = None
         self._latest_planning_response_json: Optional[Dict[str, Any]] = None
         self._continuous_scene_plan: Optional[ScenePlan] = None
+        self._active_analysis_table: Optional[AlgorithmAnalysisTable] = None
+        self._active_explanation_table: Optional[AlgorithmExplanationTable] = None
 
     # ========== 语言强制指令模板（运行时按 target_language 渲染） ==========
     # 注意：prepend 方式注入，避免改动下方海量 {{..}}-escaped JSON 模板。
@@ -2662,27 +2667,88 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
 
         raise ValueError(f"Unsupported tts_provider for voiceover prompt: {provider}")
 
+    def _build_beat_codegen_contract_section(
+        self,
+        analysis_table: AlgorithmAnalysisTable,
+        explanation_table: AlgorithmExplanationTable,
+    ) -> str:
+        """Build the strict Beat-driven contract injected into CodeAgent's prompt."""
+        code_lines = "\n".join(
+            f"{idx:2d} | {line}"
+            for idx, line in enumerate(analysis_table.code_elements.source_code.splitlines(), start=1)
+        )
+        beats_payload = [b.model_dump() for b in explanation_table.beats]
+        return (
+            "\n\n============================================================\n"
+            "EXECUTION-GROUNDED BEAT CODEGEN CONTRACT (MANDATORY)\n"
+            "============================================================\n"
+            "You are translating a verified, execution-grounded Beat table (Table 4) into Manim code.\n"
+            "DO NOT invent different runtime values, branches, or narration text.\n\n"
+            f"ALGORITHM: {analysis_table.code_elements.algorithm_name}\n"
+            f"INPUT CASE: {analysis_table.execution_trace.input_case}\n"
+            f"TARGET DURATION LIMIT: {explanation_table.duration_limit_sec}s\n\n"
+            "SOURCE CODE TO DISPLAY IN CODE PANEL (1-based line numbers):\n"
+            f"```python\n{code_lines}\n```\n\n"
+            "BEAT CONTRACT RULES (CHECKED AUTOMATICALLY BY STATIC VALIDATOR):\n"
+            "1. Organize `construct(self)` by Step helper methods (`self.step_1_...()`, `self.step_2_...()`, ...)\n"
+            "   following the exact order of `step_id` in the Beat list below.\n"
+            "2. Emit EXACTLY ONE `with self.voiceover(text=...) as tracker:` block per Beat.\n"
+            "   - Put a marker comment `# Beat <beat_id> | Trace: <trace_ids> | Lines: <highlight_lines>`\n"
+            "     immediately above each Beat's `with self.voiceover(...)` block.\n"
+            "   - Use each Beat's `narration` VERBATIM as `text=...` (do not merge, drop, or rewrite Beats).\n"
+            "3. Render a clean side/corner code panel showing the algorithm source code above, and add a helper\n"
+            "   `self.highlight_code_line(line_no)` (or highlight the active line rectangle) that is called inside\n"
+            "   EVERY Beat block with that Beat's `highlight_lines`.\n"
+            "4. Execute the Beat's `visual_ops` inside its `with self.voiceover(...)` block using base-class helpers,\n"
+            "   keeping animation durations <= `tracker.duration` so the screen holds `expected_end_state`\n"
+            "   until the narration finishes.\n\n"
+            "ORDERED BEATS (TABLE 4):\n"
+            f"{json.dumps(beats_payload, ensure_ascii=False, indent=2)}\n"
+        )
+
     def execute(
         self,
         concept_analysis: ConceptAnalysis,
         target_language: str = "English",
         render_quality: Optional[str] = None,
+        analysis_table: Optional[AlgorithmAnalysisTable] = None,
+        explanation_table: Optional[AlgorithmExplanationTable] = None,
     ) -> AnimationResult:
 
         # Store on self so downstream prompt builders pick it up without needing
         # to thread the parameter through every private helper signature.
         self.target_language = target_language
+        self._active_analysis_table = analysis_table
+        self._active_explanation_table = explanation_table
 
         start_time = time.time()
         self.logger.info(
             f"Starting animation generation for: {concept_analysis.main_concept} "
-            f"(target_language={target_language})"
+            f"(target_language={target_language}, beat_mode={explanation_table is not None})"
         )
 
         try:
-            # Step 1: Generate scene plans
-            scene_plans, response_json = self._generate_scene_plans(concept_analysis)
-            self.logger.info(f"Generated {len(scene_plans)} scene plans")
+            # Step 1: Generate scene plans (or compile deterministically from Table 4 Beats)
+            if explanation_table is not None and analysis_table is not None:
+                beat_plan = build_scene_plan_from_beats(analysis_table, explanation_table)
+                scene_plans = [beat_plan]
+                response_json = {
+                    "canonical_example": {
+                        "input_case": analysis_table.execution_trace.input_case,
+                        "final_return": analysis_table.execution_trace.final_return,
+                        "invariant": "; ".join(analysis_table.code_elements.invariants),
+                    },
+                    "scene_plans": [beat_plan.model_dump()],
+                    "beat_count": len(explanation_table.beats),
+                }
+                self._latest_planning_response_json = response_json
+                self.logger.info(
+                    "Compiled deterministic Beat-driven scene plan (%d beats)",
+                    len(explanation_table.beats),
+                )
+            else:
+                scene_plans, response_json = self._generate_scene_plans(concept_analysis)
+                self.logger.info(f"Generated {len(scene_plans)} scene plans")
 
             # Save scene plans for debugging
             self._save_scene_plans(scene_plans, concept_analysis, response_json)
@@ -2939,6 +3005,18 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
                     )
                     self.logger.info(f"SKILL 模板已注入到 Prompt：{template_name} (family: {family})")
 
+            if self._active_explanation_table is not None and self._active_analysis_table is not None:
+                formatted_prompt += self._build_beat_codegen_contract_section(
+                    self._active_analysis_table,
+                    self._active_explanation_table,
+                )
+                user_msg += (
+                    "\n\nBEAT CONTRACT ENFORCEMENT: Follow the EXECUTION-GROUNDED BEAT CODEGEN CONTRACT above "
+                    "strictly. Emit one `# Beat <beat_id>` + `with self.voiceover(text=...)` block per Beat "
+                    "using the exact narration text and call `self.highlight_code_line(...)` with each Beat's "
+                    "`highlight_lines`."
+                )
+
             effective_temperature = (
                 temperature_override
                 if temperature_override is not None
@@ -3171,10 +3249,20 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
                 if report.cli_error and fix_round == 0:
                     self.logger.debug("manim-lint: %s", report.cli_error)
 
-                if not report.has_errors():
+                beat_report = None
+                if self._active_explanation_table is not None:
+                    beat_report = validate_manim_against_beats(
+                        code,
+                        self._active_explanation_table,
+                    )
+
+                has_lint_errors = report.has_errors()
+                has_beat_errors = beat_report is not None and not beat_report.passed
+
+                if not has_lint_errors and not has_beat_errors:
                     if fix_round > 0:
                         self.logger.info(
-                            "Lint clean for scene %s after %s fix round(s)",
+                            "Lint & Beat checks clean for scene %s after %s fix round(s)",
                             sc.scene_id,
                             fix_round,
                         )
@@ -3188,7 +3276,7 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
 
                 if fix_round >= max_attempts:
                     self.logger.warning(
-                        "Lint still has errors for scene %s after %s fix attempt(s); proceeding to render",
+                        "Lint/Beat checks still have errors for scene %s after %s fix attempt(s); proceeding to render",
                         sc.scene_id,
                         max_attempts,
                     )
@@ -3205,6 +3293,8 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
                 for d in errors[:30]:
                     loc = f"{d.line or 0}:{d.column or 0}"
                     diag_lines.append(f"{loc} [{d.code}] {d.message}")
+                if has_beat_errors and beat_report is not None:
+                    diag_lines.append(beat_report.format_for_llm())
                 diagnostics_text = "\n".join(diag_lines) if diag_lines else "(no error rows parsed)"
 
                 fix_prompt = self.LINT_FIX_PROMPT.format(

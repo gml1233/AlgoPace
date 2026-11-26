@@ -22,6 +22,18 @@ from datetime import datetime
 from config import settings
 # 从自定义agents.concept_interpreter模块导入概念解释器代理类和概念分析结果类
 from agents.concept_interpreter import ConceptInterpreterAgent, ConceptAnalysis
+# 从自定义新架构模块导入执行跟踪与节拍教学代理（Agent 1 / Agent 2 / Agent 3）
+from agents.algorithm_analyzer import AlgorithmAnalysisAgent
+from agents.step_segmenter import AlgorithmStepAgent
+from agents.explanation_planner import (
+    AlgorithmExplanationAgent,
+    build_concept_analysis_from_tables,
+)
+from agents.algorithm_models import (
+    AlgorithmAnalysisTable,
+    AlgorithmStepTable,
+    AlgorithmExplanationTable,
+)
 # 从自定义agents.manim_agent模块导入Manim动画生成代理类
 from agents.manim_agent import ManimAgent
 # 从自定义agents.manim_models模块导入动画配置类
@@ -81,6 +93,29 @@ class Pipeline:
             model=settings.reasoning_model,  # 用于推理的大模型名称
             reasoning_tokens=settings.interpreter_reasoning_tokens,  # 概念解释的最大token数限制
             reasoning_effort=settings.interpreter_reasoning_effort  # 概念解释的推理力度（控制生成质量）
+        )
+
+        # 初始化执行跟踪与节拍规划三代理链路（当用户提供算法源码与输入用例时启用）
+        self.algorithm_analyzer = AlgorithmAnalysisAgent(
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+            model=settings.reasoning_model,
+            reasoning_tokens=settings.interpreter_reasoning_tokens,
+            reasoning_effort=settings.interpreter_reasoning_effort,
+        )
+        self.step_segmenter = AlgorithmStepAgent(
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+            model=settings.reasoning_model,
+            reasoning_tokens=settings.interpreter_reasoning_tokens,
+            reasoning_effort=settings.interpreter_reasoning_effort,
+        )
+        self.explanation_planner = AlgorithmExplanationAgent(
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+            model=settings.reasoning_model,
+            reasoning_tokens=settings.interpreter_reasoning_tokens,
+            reasoning_effort=settings.interpreter_reasoning_effort,
         )
 
         # 初始化动画配置对象（封装所有Manim动画生成的相关配置）
@@ -170,7 +205,11 @@ class Pipeline:
             agent_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
             langfuse_user_id: Optional[str] = None,
             subtitle_style: Optional[Dict[str, Any]] = None,
-            render_quality: Optional[str] = None
+            render_quality: Optional[str] = None,
+            algorithm_code: Optional[str] = None,
+            input_case: Optional[Any] = None,
+            duration_limit: Optional[float] = None,
+            offline_planning: bool = False,
     ) -> Dict[str, Any]:
         # 首次生成渲染质量：前端可传入 render_quality="l" 走低质量快速预览，确认效果后
         # 再用二次渲染切高质量重渲。质量作为「逐次参数」一路下传到渲染器
@@ -239,31 +278,76 @@ class Pipeline:
 
         try:
             with root_ctx, attr_ctx:
-                if progress_callback:
-                    progress_callback("Analyzing concept...", 0.1)
+                analysis_table: Optional[AlgorithmAnalysisTable] = None
+                step_table: Optional[AlgorithmStepTable] = None
+                explanation_table: Optional[AlgorithmExplanationTable] = None
+                beat_tables_path: Optional[Path] = None
 
-                if langfuse:
-                    with langfuse.start_as_current_observation(
-                        as_type="agent",
-                        name="concept-interpreter",
-                        input={"concept": (concept[:200] + "..." if len(concept) > 200 else concept) if concept else ""},
-                    ) as obs:
+                if algorithm_code and algorithm_code.strip():
+                    effective_duration = float(duration_limit) if duration_limit else 90.0
+                    if progress_callback:
+                        progress_callback("Running AST analysis & targeted sandbox trace...", 0.1)
+
+                    analysis_table = self.algorithm_analyzer.execute(
+                        algorithm_name=concept.strip() or "algorithm",
+                        source_code=algorithm_code,
+                        input_case=input_case,
+                        target_language=target_language,
+                        offline=offline_planning,
+                    )
+
+                    if progress_callback:
+                        progress_callback("Segmenting execution trace into algorithm steps...", 0.2)
+
+                    step_table = self.step_segmenter.execute(
+                        analysis_table,
+                        target_language=target_language,
+                        offline=offline_planning,
+                    )
+
+                    if progress_callback:
+                        progress_callback("Planning Beat-driven pedagogical explanations...", 0.3)
+
+                    explanation_table = self.explanation_planner.execute(
+                        analysis_table,
+                        step_table,
+                        duration_limit_sec=effective_duration,
+                        target_language=target_language,
+                        offline=offline_planning,
+                    )
+
+                    beat_tables_path = self._save_beat_tables(
+                        concept, analysis_table, step_table, explanation_table
+                    )
+                    analysis = build_concept_analysis_from_tables(
+                        analysis_table, step_table, explanation_table
+                    )
+                else:
+                    if progress_callback:
+                        progress_callback("Analyzing concept...", 0.1)
+
+                    if langfuse:
+                        with langfuse.start_as_current_observation(
+                            as_type="agent",
+                            name="concept-interpreter",
+                            input={"concept": (concept[:200] + "..." if len(concept) > 200 else concept) if concept else ""},
+                        ) as obs:
+                            analysis = self._execute_concept_interpretation(
+                                concept,
+                                knowledge_content,
+                                target_language=target_language,
+                            )
+                            obs.update(output=_langfuse_output_without_local_paths(analysis.model_dump()))
+                    else:
                         analysis = self._execute_concept_interpretation(
                             concept,
                             knowledge_content,
                             target_language=target_language,
                         )
-                        obs.update(output=_langfuse_output_without_local_paths(analysis.model_dump()))
-                else:
-                    analysis = self._execute_concept_interpretation(
-                        concept,
-                        knowledge_content,
-                        target_language=target_language,
-                    )
 
-                # 更新进度：概念分析完成，进度30%
-                if progress_callback:
-                    progress_callback("Concept analysis complete", 0.3)
+                    # 更新进度：概念分析完成，进度30%
+                    if progress_callback:
+                        progress_callback("Concept analysis complete", 0.3)
 
                 analysis_path = self._save_analysis(analysis, concept)
 
@@ -279,12 +363,16 @@ class Pipeline:
                         animation_result = self._execute_manim_generation(
                             analysis, target_language=target_language,
                             render_quality=effective_render_quality,
+                            analysis_table=analysis_table,
+                            explanation_table=explanation_table,
                         )
                         obs.update(output=_langfuse_output_without_local_paths(animation_result.model_dump() if hasattr(animation_result, "model_dump") else {"success": animation_result.success}))
                 else:
                     animation_result = self._execute_manim_generation(
                         analysis, target_language=target_language,
                         render_quality=effective_render_quality,
+                        analysis_table=analysis_table,
+                        explanation_table=explanation_table,
                     )
 
                 if progress_callback:
@@ -407,6 +495,10 @@ class Pipeline:
                     "status": "success",
                     "concept_analysis": analysis.model_dump(),
                     "analysis_path": str(analysis_path),
+                    "algorithm_analysis": analysis_table.model_dump() if analysis_table else None,
+                    "algorithm_steps": step_table.model_dump() if step_table else None,
+                    "algorithm_explanation": explanation_table.model_dump() if explanation_table else None,
+                    "beat_tables_path": str(beat_tables_path) if beat_tables_path else None,
                     "animation_result": animation_result.model_dump() if animation_result.success else None,
                     "script_result": script_result,
                     "audio_result": None,
@@ -1329,16 +1421,42 @@ class Pipeline:
 
     # Phase 2-3 methods（第2-3阶段相关方法）
 
+    def _save_beat_tables(
+        self,
+        original_concept: str,
+        analysis_table: AlgorithmAnalysisTable,
+        step_table: AlgorithmStepTable,
+        explanation_table: AlgorithmExplanationTable,
+    ) -> Path:
+        """Save the 4-table execution-grounded IR bundle to JSON for traceability."""
+        safe_name = "".join(c if c.isalnum() else "_" for c in original_concept.lower())[:50] or "algorithm"
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filepath = self.config.analyses_dir / f"{safe_name}_beat_tables_{timestamp}.json"
+        payload = {
+            "table_1_code_elements": analysis_table.code_elements.model_dump(),
+            "table_2_execution_trace": analysis_table.execution_trace.model_dump(),
+            "table_3_algorithm_steps": step_table.model_dump(),
+            "table_4_explanation_beats": explanation_table.model_dump(),
+        }
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        self.logger.info(f"Execution-grounded 4-table IR saved to {filepath}")
+        return filepath
+
     def _execute_manim_generation(
         self,
         analysis: ConceptAnalysis,
         target_language: str = "English",
         render_quality: Optional[str] = None,
+        analysis_table: Optional[AlgorithmAnalysisTable] = None,
+        explanation_table: Optional[AlgorithmExplanationTable] = None,
     ):
         """Phase 2: Generate Manim animations"""
         # 内部私有方法：执行Manim动画生成步骤
         self.logger.info(
-            "Step 2: Animation Generation (target_language=%s)", target_language
+            "Step 2: Animation Generation (target_language=%s, beat_mode=%s)",
+            target_language,
+            explanation_table is not None,
         )
         # 调用Manim代理的execute方法，传入概念分析结果，返回动画生成结果
         # render_quality 为 None 时回退到渲染器默认质量（settings.manim_quality）。
@@ -1346,6 +1464,8 @@ class Pipeline:
             analysis,
             target_language=target_language,
             render_quality=render_quality,
+            analysis_table=analysis_table,
+            explanation_table=explanation_table,
         )
 
     def _load_knowledge_document(self, document_path: str) -> Optional[str]:
