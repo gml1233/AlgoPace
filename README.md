@@ -1,6 +1,21 @@
-# AlgoT2V
+# AlgoT2V / AlgoPace
 
-**AI-powered STEM concept visualizer that generates narrated educational animations using Manim, LLMs, and multimodal AI.**
+**AI-powered STEM & execution-grounded algorithm teaching video generator using AST analysis, sandboxed execution tracing, Beat-driven pedagogical planning, and Manim.**
+
+## New in AlgoPace v0.2: Execution-Grounded Beat Pipeline
+
+In addition to concept-only generation, AlgoPace now supports providing **Algorithm Name + Python Code + Input Test Case + Duration Limit** to run a fully traceable 4-table pipeline (see [docs/architecture-trace-beat.md](docs/architecture-trace-beat.md)):
+
+1. **Static AST Analyzer (`tools/ast_analyzer.py`) + Agent 1 (`agents/algorithm_analyzer.py`)**: Assigns stable `V/C/U/F` code IDs, explains semantic roles & invariants, and emits a targeted instrumentation checklist (**Table 1**).
+2. **Targeted Sandbox Tracer (`tools/execution_tracer.py`)**: Runs the user's test case in a restricted sandbox (step & timeout guarded) to deterministically capture runtime events `S01..Sn`, call-stack depth, node pointer `relink` / array `swap` diffs, and branch coverage (**Table 2**).
+3. **Step Segmentation Agent (`agents/step_segmenter.py`)**: Groups runtime events into hierarchical steps (`Phase -> Step`) with verified branch outcomes and skipped statements (**Table 3**).
+4. **Beat Explanation Agent (`agents/explanation_planner.py`)**: Plans 3-layer (**What → Why → Idea**) narration split into audio-visual **Beats** with duration-aware `FAST_FORWARD` merging (**Table 4**).
+5. **Beat-Aligned Manim CodeGen & Validator (`agents/manim_agent.py`, `tools/beat_validator.py`)**: Maps each Beat 1-to-1 to a `with self.voiceover(...)` block with synchronized code-line highlighting, statically verified before rendering.
+
+Run the test suite:
+```bash
+pytest tests/test_ast_and_tracer.py tests/test_beat_pipeline.py
+```
 
 
 ## Features
