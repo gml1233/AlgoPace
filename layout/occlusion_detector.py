@@ -620,12 +620,23 @@ class DryRunSceneProber:
         # moving submobject (e.g., an individual array cell travelling along a swap arc)
         # while retaining its `parent_id` so it does not falsely collide with its own group.
         if 0.0 < alpha < 1.0 and moving_mobjects:
+            top_mobs = list(getattr(scene, "mobjects", []))
             for m_idx, mm in enumerate(moving_mobjects):
                 if id(mm) in seen_ids:
                     continue
                 seen_ids.add(id(mm))
                 snap = self._extract_mobject_snapshot(mm, 1000 + m_idx)
                 if snap is not None:
+                    # Dynamically appended children (e.g. `edges_grp.add(edge_line)` inside a loop
+                    # AFTER `self.mount(...)`) inherit their enclosing mounted parent's entity_id!
+                    if not snap.parent_id:
+                        for top in top_mobs:
+                            if top is mm:
+                                continue
+                            top_meta = getattr(top, "_algopace_meta", None)
+                            if top_meta and top_meta.get("entity_id") and hasattr(top, "get_family") and mm in top.get_family():
+                                snap.parent_id = str(top_meta["entity_id"])
+                                break
                     snap.is_submobject = False
                     if snap.parent_id:
                         snap.entity_id = f"{snap.parent_id}__moving_{m_idx}"
@@ -715,6 +726,12 @@ class DryRunSceneProber:
                     if p_tag:
                         participants.update(p_tag)
                     m = getattr(anim, "mobject", None)
+                    target_m = getattr(anim, "target_mobject", None)
+                    # Propagate parent ownership across ReplacementTransform(old, new)
+                    if m is not None and target_m is not None:
+                        m_meta = getattr(m, "_algopace_meta", None)
+                        if m_meta and not hasattr(target_m, "_algopace_meta"):
+                            setattr(target_m, "_algopace_meta", dict(m_meta))
                     if m is not None:
                         moving_mobs.append(m)
                         meta = getattr(m, "_algopace_meta", None) or {}
