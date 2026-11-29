@@ -170,6 +170,16 @@ class Settings(BaseSettings):
     manim_lint_geometry: str = "manim_points"  # auto, aabb, manim_points
     manim_lint_timeout: int = 60  # seconds per file
 
+    # ========== 时空防遮挡 4-Agent 预设与自校准修复配置 (AlgoPace v0.3) ==========
+    # 是否启用 Agent 2 神经-符号时空布局预设（Zone 分区 + 区间槽位调度 + 约束求解 + 运动走廊）
+    spatiotemporal_layout_enabled: bool = True
+    # 是否启用 Agent 4 无渲染时空干跑检测与四级自校准修复闭环
+    occlusion_repair_enabled: bool = True
+    # Agent 4 自校准修复最大迭代轮数
+    occlusion_repair_max_rounds: int = 3
+    # 字体可读性下限（pt），用于约束求解器与 UNSAT 协商判定
+    occlusion_min_readable_font_size: float = 16.0
+
     # 渲染失败自动修复：Manim 渲染子进程报错时，把 stderr 喂给 LLM 重新生成代码并再渲染
     # （覆盖静态 lint 抓不到的运行时错误，例如 ManimColor==str TypeError、AttributeError 等）
     manim_render_fix_enabled: bool = True

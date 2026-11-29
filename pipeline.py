@@ -104,6 +104,10 @@ class Pipeline:
             render_regen_enabled=settings.manim_render_regen_enabled,
             render_regen_temperature_boost=settings.manim_render_regen_temperature_boost,
             render_stub_enabled=settings.manim_render_stub_enabled,
+            spatiotemporal_layout_enabled=settings.spatiotemporal_layout_enabled,
+            occlusion_repair_enabled=settings.occlusion_repair_enabled,
+            occlusion_repair_max_rounds=settings.occlusion_repair_max_rounds,
+            occlusion_min_readable_font_size=settings.occlusion_min_readable_font_size,
         )
 
         # 初始化第2步：Manim动画生成代理（负责根据概念分析结果生成无声动画视频）
@@ -387,7 +391,20 @@ class Pipeline:
                         "file_size_mb": video_result.file_size_mb if video_result else None,
                         "resolution": video_result.resolution if video_result else None,
                         "video_composition_time": video_result.generation_time if video_result else None
-                    } if video_result else None
+                    } if video_result else None,
+                    "spatiotemporal_occlusion": {
+                        "layout_topology": (
+                            self.manim_agent._latest_layout_contract.topology
+                            if getattr(self.manim_agent, "_latest_layout_contract", None) is not None
+                            else None
+                        ),
+                        "layout_satisfiable": (
+                            self.manim_agent._latest_layout_contract.satisfiable
+                            if getattr(self.manim_agent, "_latest_layout_contract", None) is not None
+                            else None
+                        ),
+                        "guard_reports": list(getattr(self.manim_agent, "_latest_occlusion_reports", [])),
+                    },
                 }
 
                 self.logger.info(f"Pipeline completed successfully in {metadata['total_duration']:.2f}s")
