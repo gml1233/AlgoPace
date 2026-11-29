@@ -19,6 +19,9 @@ from .algorithm_models import (
     ExplanationBeat,
     AlgorithmExplanationTable,
 )
+from .script_planner_agent import ScriptPlannerAgent
+from .layout_preset_agent import LayoutPresetAgent
+from .occlusion_guard_agent import OcclusionGuardAgent
 
 __all__ = [
     'BaseAgent',
@@ -40,4 +43,7 @@ __all__ = [
     'VisualOp',
     'ExplanationBeat',
     'AlgorithmExplanationTable',
+    'ScriptPlannerAgent',
+    'LayoutPresetAgent',
+    'OcclusionGuardAgent',
 ]

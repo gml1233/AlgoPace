@@ -22,6 +22,7 @@ pytest tests/test_ast_and_tracer.py tests/test_beat_pipeline.py
 
 - 🎬 **Automated Animation Generation**: Convert STEM concepts to Manim animations
 - 🧠 **Multi-Agent Architecture**: Concept interpreter + Manim code generator agents
+- 📐 **Spatiotemporal Occlusion-Aware 4-Agent Pipeline (AlgoPace v0.3)**: Execution-grounded `Tracked*` trace & lifecycle analysis (Agent 1), Neuro-Symbolic constraint presetting with Zone partitioning, interval slot scheduling & motion corridors (Agent 2), locked code scaffolding + runtime container guardrails + AST compliance linter (Agent 3), and zero-render spatiotemporal dry-run detection (including `0 < alpha < 1` in-motion probing & narrow-phase geometry) with 4-tier self-calibrating repair (Agent 4). See [docs/architecture-spatiotemporal-occlusion.md](docs/architecture-spatiotemporal-occlusion.md).
 - 🎙️ **AI Narration**: Narration is generated directly in Manim `VoiceoverScene` code
 - 🔊 **Text-to-Speech**: Powered by `manim-voiceover` + custom Edge TTS service (Edge/OpenAI/ElevenLabs/Coqui)
 - ⚡ **Parallel Processing**: Concurrent scene code generation for faster output

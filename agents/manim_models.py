@@ -91,6 +91,13 @@ class AnimationConfig(BaseModel):
     lint_geometry: str = "manim_points"  # auto | aabb | manim_points
     lint_timeout: int = 60
 
+    # Spatiotemporal occlusion-aware presetting & 4-tier self-calibrating repair (AlgoPace v0.3)
+    spatiotemporal_layout_enabled: bool = True
+    occlusion_repair_enabled: bool = True
+    occlusion_repair_max_rounds: int = 3
+    occlusion_in_motion_alphas: Tuple[float, ...] = (0.25, 0.5, 0.75)
+    occlusion_min_readable_font_size: float = 16.0
+
     # Render-failure auto-fix: feed stderr back to the LLM and re-render when
     # Manim raises a runtime error that static lint cannot catch (e.g.
     # TypeError / AttributeError from buggy generated code).

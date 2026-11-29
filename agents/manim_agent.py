@@ -111,6 +111,52 @@ class ManimAgent(BaseAgent):
         self._active_analysis_table: Optional[AlgorithmAnalysisTable] = None
         self._active_explanation_table: Optional[AlgorithmExplanationTable] = None
 
+        # ========== Spatiotemporal Occlusion-Aware 4-Agent Subsystem (v0.3) ==========
+        self._latest_script_plan: Optional[Any] = None
+        self._latest_layout_contract: Optional[Any] = None
+        self._latest_occlusion_reports: List[Dict[str, Any]] = []
+        self._spatiotemporal_tokens = None
+        self.script_planner = None
+        self.layout_presetter = None
+        self.occlusion_guard = None
+        if getattr(self.config, "spatiotemporal_layout_enabled", True):
+            try:
+                from layout.design_tokens import DesignTokens
+                from agents.script_planner_agent import ScriptPlannerAgent
+                from agents.layout_preset_agent import LayoutPresetAgent
+                from agents.occlusion_guard_agent import OcclusionGuardAgent
+
+                self._spatiotemporal_tokens = DesignTokens(
+                    subtitle_safe_zone_height=float(getattr(settings, "subtitle_safe_zone_units", 0.72)),
+                    min_readable_font_size=float(getattr(self.config, "occlusion_min_readable_font_size", 16.0)),
+                )
+                self.script_planner = ScriptPlannerAgent(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model,
+                    use_llm=False,  # Deterministic tracked trace + canonical fallback avoids extra latency
+                )
+                self.layout_presetter = LayoutPresetAgent(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model,
+                    tokens=self._spatiotemporal_tokens,
+                    enable_manim_probe=True,
+                    use_llm=False,
+                )
+                self.occlusion_guard = OcclusionGuardAgent(
+                    preset_agent=self.layout_presetter,
+                    tokens=self._spatiotemporal_tokens,
+                    in_motion_alphas=tuple(getattr(self.config, "occlusion_in_motion_alphas", (0.25, 0.5, 0.75))),
+                    max_repair_rounds=int(getattr(self.config, "occlusion_repair_max_rounds", 3)),
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model,
+                    use_llm_patcher=bool(getattr(self.config, "occlusion_repair_enabled", True)),
+                )
+            except Exception as st_err:
+                self.logger.warning("Spatiotemporal layout subsystem initialization skipped: %s", st_err)
+
     # ========== 语言强制指令模板（运行时按 target_language 渲染） ==========
     # 注意：prepend 方式注入，避免改动下方海量 {{..}}-escaped JSON 模板。
     _PLANNING_LANGUAGE_DIRECTIVE = (
@@ -2728,6 +2774,30 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
         )
 
         try:
+            # Step 0.5: Build execution-grounded ScriptPlan (Agent 1) & Spatiotemporal LayoutContract (Agent 2)
+            self._latest_script_plan = None
+            self._latest_layout_contract = None
+            self._latest_occlusion_reports = []
+            if self.script_planner is not None and self.layout_presetter is not None:
+                try:
+                    self._latest_script_plan = self.script_planner.execute(
+                        algorithm_name=concept_analysis.main_concept,
+                        target_language=target_language,
+                    )
+                    self._latest_layout_contract = self.layout_presetter.execute(
+                        plan=self._latest_script_plan,
+                    )
+                    self.logger.info(
+                        "Agent 2 Spatiotemporal LayoutContract solved (topology=%s, satisfiable=%s, zones=%d, corridors=%d, evictions=%d)",
+                        self._latest_layout_contract.topology,
+                        self._latest_layout_contract.satisfiable,
+                        len(self._latest_layout_contract.zones),
+                        len(self._latest_layout_contract.corridors),
+                        len(self._latest_layout_contract.evictions),
+                    )
+                except Exception as preset_err:
+                    self.logger.warning("Agent 2 layout presetting skipped (continuing legacy path): %s", preset_err)
+
             # Step 1: Generate scene plans (or compile deterministically from Table 4 Beats)
             if explanation_table is not None and analysis_table is not None:
                 beat_plan = build_scene_plan_from_beats(analysis_table, explanation_table)
@@ -2759,6 +2829,9 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
 
             # Step 2.5: manim-lint + optional LLM fix pass
             scene_codes = self._lint_and_fix_scene_codes(scene_codes, scene_plans)
+
+            # Step 2.6: Agent 4 zero-render spatiotemporal occlusion detection & 4-tier self-calibrating repair
+            scene_codes = self._verify_and_repair_occlusions(scene_codes)
 
             # Step 3: Render each scene (with LLM auto-fix on runtime errors)
             # render_quality 为 None 时回退到渲染器默认质量；首次生成默认传入 "l" 走低质量快速预览。
@@ -3017,6 +3090,18 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
                     "`highlight_lines`."
                 )
 
+            # Inject Agent 2 Spatiotemporal Layout Contract into Agent 3's prompt
+            if self._latest_script_plan is not None and self._latest_layout_contract is not None:
+                try:
+                    from layout.scaffolding import build_codegen_contract_prompt
+
+                    formatted_prompt += build_codegen_contract_prompt(
+                        plan=self._latest_script_plan,
+                        contract=self._latest_layout_contract,
+                    )
+                except Exception as cp_err:
+                    self.logger.debug("Skipping spatiotemporal prompt contract injection: %s", cp_err)
+
             effective_temperature = (
                 temperature_override
                 if temperature_override is not None
@@ -3206,6 +3291,64 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
         self.logger.info(f"Parallel code generation complete: {len(scene_codes)}/{len(scene_plans)} succeeded")
 
         return scene_codes
+
+    def _verify_and_repair_occlusions(
+        self,
+        scene_codes: List[ManimSceneCode],
+    ) -> List[ManimSceneCode]:
+        """Step 2.6 (Agent 4): Zero-render spatiotemporal occlusion probing & 4-tier repair."""
+        if (
+            not getattr(self.config, "occlusion_repair_enabled", True)
+            or self.occlusion_guard is None
+            or self._latest_script_plan is None
+            or self._latest_layout_contract is None
+            or not scene_codes
+        ):
+            return scene_codes
+
+        repaired_codes: List[ManimSceneCode] = []
+        for sc in scene_codes:
+            try:
+                compliance, repair_report = self.occlusion_guard.verify_and_repair(
+                    plan=self._latest_script_plan,
+                    contract=self._latest_layout_contract,
+                    code=sc.manim_code,
+                    scene_class_name=sc.scene_name,
+                )
+                self._latest_layout_contract = repair_report.updated_contract
+                self._latest_occlusion_reports.append(
+                    {
+                        "scene_id": sc.scene_id,
+                        "compliance_passed": compliance.passed,
+                        "converged": repair_report.converged,
+                        "rounds": repair_report.rounds_executed,
+                        "tiers_used": repair_report.tiers_used,
+                        "initial_score": repair_report.initial_report.spatial_quality_score,
+                        "final_score": repair_report.final_report.spatial_quality_score,
+                        "final_summary": repair_report.final_report.summary,
+                    }
+                )
+                self.logger.info(
+                    "Agent 4 OcclusionGuard [%s]: %s -> %s (tiers=%s, rounds=%d)",
+                    sc.scene_id,
+                    repair_report.initial_report.summary,
+                    repair_report.final_report.summary,
+                    repair_report.tiers_used,
+                    repair_report.rounds_executed,
+                )
+                repaired_codes.append(
+                    ManimSceneCode(
+                        scene_id=sc.scene_id,
+                        scene_name=sc.scene_name,
+                        manim_code=repair_report.updated_code,
+                        raw_llm_output=sc.raw_llm_output,
+                        extraction_method=sc.extraction_method,
+                    )
+                )
+            except Exception as exc:
+                self.logger.warning("Agent 4 occlusion check skipped for %s: %s", sc.scene_id, exc)
+                repaired_codes.append(sc)
+        return repaired_codes
 
     def _lint_and_fix_scene_codes(
         self,
