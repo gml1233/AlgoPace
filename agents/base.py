@@ -37,6 +37,18 @@ class BaseAgent(ABC):
         self.prompt_tokens = 0
         self.completion_tokens = 0
 
+    def _is_deepseek_endpoint(self) -> bool:
+        """Return True when calling the official DeepSeek OpenAI-compatible endpoint."""
+        url = (self.base_url or "").lower()
+        return "deepseek.com" in url
+
+    def _effective_max_tokens(self) -> int:
+        """Clamp max_tokens for endpoints with lower per-model caps (e.g. deepseek-chat <= 8192)."""
+        mt = int(self.max_tokens)
+        if self._is_deepseek_endpoint() and (self.model or "").lower() == "deepseek-chat":
+            return min(mt, 8192)
+        return mt
+
     def _call_llm(
         self,
         system_prompt: str,
@@ -46,6 +58,7 @@ class BaseAgent(ABC):
         json_mode: bool = False,
     ) -> str:
         """Call LLM with retry logic and error handling using HTTPS API.
+        Supports DeepSeek official API and OpenRouter-compatible endpoints.
         When Langfuse is enabled (config), uses langfuse.openai OpenAI client for automatic tracing.
         """
         use_langfuse = False
@@ -55,8 +68,15 @@ class BaseAgent(ABC):
         except Exception:
             pass
 
+        is_deepseek = self._is_deepseek_endpoint()
+        effective_max_tokens = self._effective_max_tokens()
+        effective_system_prompt = system_prompt
+        # DeepSeek requires the word "json" in messages whenever response_format=json_object is used.
+        if json_mode and is_deepseek and "json" not in (system_prompt + user_message).lower():
+            effective_system_prompt = system_prompt + "\n\nRespond with a valid JSON object."
+
         messages = [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": effective_system_prompt},
             {"role": "user", "content": user_message},
         ]
 
@@ -69,13 +89,13 @@ class BaseAgent(ABC):
                             "model": self.model,
                             "messages": messages,
                             "temperature": temperature,
-                            "max_tokens": self.max_tokens,
+                            "max_tokens": effective_max_tokens,
                             "timeout": 300.0,
                         }
                         if self.top_p is not None:
                             kwargs["top_p"] = self.top_p
                         extra = {}
-                        if self.reasoning_tokens is not None or self.reasoning_effort is not None:
+                        if not is_deepseek and (self.reasoning_tokens is not None or self.reasoning_effort is not None):
                             extra["reasoning"] = {"enabled": True}
                             if self.reasoning_tokens is not None:
                                 extra["reasoning"]["max_tokens"] = int(self.reasoning_tokens)
@@ -84,7 +104,10 @@ class BaseAgent(ABC):
                             # When thinking is enabled, force temperature to 1.0 to avoid 400 Bad Request
                             kwargs["temperature"] = 1.0
                         if json_mode:
-                            extra["response_format"] = {"type": "json_object"}
+                            if is_deepseek:
+                                kwargs["response_format"] = {"type": "json_object"}
+                            else:
+                                extra["response_format"] = {"type": "json_object"}
                         if extra:
                             kwargs["extra_body"] = extra
                         response = client.chat.completions.create(**kwargs)
@@ -108,12 +131,14 @@ class BaseAgent(ABC):
                     "model": self.model,
                     "messages": messages,
                     "temperature": temperature,
-                    "max_tokens": self.max_tokens,
+                    "max_tokens": effective_max_tokens,
                 }
                 if self.top_p is not None:
                     payload["top_p"] = self.top_p
-                
-                if self.reasoning_tokens is not None or self.reasoning_effort is not None:
+
+                # DeepSeek official API selects reasoning via model name (`deepseek-reasoner`)
+                # rather than OpenRouter's proprietary `reasoning` payload block.
+                if not is_deepseek and (self.reasoning_tokens is not None or self.reasoning_effort is not None):
                     payload["reasoning"] = {"enabled": True}
                     if self.reasoning_tokens is not None:
                         payload["reasoning"]["max_tokens"] = int(self.reasoning_tokens)
@@ -121,7 +146,7 @@ class BaseAgent(ABC):
                         payload["reasoning"]["effort"] = self.reasoning_effort
                     # When thinking is enabled, force temperature to 1.0 to avoid 400 Bad Request
                     payload["temperature"] = 1.0
-                    
+
                 if json_mode:
                     payload["response_format"] = {"type": "json_object"}
 
@@ -293,7 +318,7 @@ class BaseAgent(ABC):
             "messages": messages,
             "tools": tools,
             "temperature": temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self._effective_max_tokens(),
             "timeout": 300.0,
         }
         if self.top_p is not None:
@@ -322,12 +347,12 @@ class BaseAgent(ABC):
             "messages": messages,
             "tools": tools,
             "temperature": temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self._effective_max_tokens(),
             "stream": True,
         }
         if self.top_p is not None:
             payload["top_p"] = self.top_p
-        if self.reasoning_tokens is not None or self.reasoning_effort is not None:
+        if not self._is_deepseek_endpoint() and (self.reasoning_tokens is not None or self.reasoning_effort is not None):
             payload["reasoning"] = {"enabled": True}
             if self.reasoning_tokens is not None:
                 payload["reasoning"]["max_tokens"] = int(self.reasoning_tokens)
@@ -588,11 +613,14 @@ class BaseAgent(ABC):
         sanitized_response = self._sanitize_json_output(response)
 
         try:
-            import json_repair
-            return json_repair.loads(sanitized_response)
-        except Exception as e:
-            self.logger.error(f"Failed to parse JSON response with json_repair: {e}")
-            raise ValueError(f"Invalid JSON response from LLM (even after repair): {response[:200]}...")
+            return json.loads(sanitized_response)
+        except json.JSONDecodeError:
+            try:
+                import json_repair
+                return json_repair.loads(sanitized_response)
+            except Exception as e:
+                self.logger.error(f"Failed to parse JSON response with json_repair: {e}")
+                raise ValueError(f"Invalid JSON response from LLM (even after repair): {response[:200]}...")
 
     def get_token_usage(self) -> Dict[str, int]:
         """Return token usage statistics"""
