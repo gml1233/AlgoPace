@@ -59,6 +59,15 @@ class SpatiotemporalOcclusionPipeline:
         self.tokens = tokens or DesignTokens()
         self.output_dir = Path(output_dir) if output_dir else None
 
+        if use_llm and (not api_key or not base_url or not model):
+            try:
+                from config import settings
+                api_key = api_key or settings.deepseek_api_key or settings.openrouter_api_key
+                base_url = base_url or settings.openrouter_base_url or settings.deepseek_base_url
+                model = model or settings.reasoning_model or settings.deepseek_model
+            except Exception:
+                pass
+
         self.agent1_script_planner = ScriptPlannerAgent(
             api_key=api_key,
             base_url=base_url,

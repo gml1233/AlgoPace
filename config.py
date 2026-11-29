@@ -3,7 +3,7 @@ import os
 # 从pydantic_settings模块导入BaseSettings类，用于构建配置类（支持从.env文件和环境变量加载配置）
 from pydantic_settings import BaseSettings
 # 从pydantic模块导入Field（用于配置项约束）和validator（用于自定义配置校验逻辑）
-from pydantic import Field, validator
+from pydantic import Field, validator, model_validator
 # 从pathlib模块导入Path类，用于优雅处理跨平台文件路径
 from pathlib import Path
 # 从typing模块导入Optional（可选类型）和Any（任意类型），用于类型注解
@@ -15,10 +15,16 @@ class Settings(BaseSettings):
     # 特性：自动从.env文件加载配置，支持环境变量覆盖，自带数据校验功能
 
     # ========== API 密钥配置区 ==========
-    # OpenRouter API密钥（必填，用于调用大模型进行推理）
-    openrouter_api_key: str
-    # Google API密钥（必填，用于调用Gemini多模态模型生成脚本）
-    google_api_key: str
+    # DeepSeek API 密钥（从 .env / 环境变量读取，严禁硬编码到代码）
+    deepseek_api_key: Optional[str] = None
+    # DeepSeek API 基础地址（默认官方 OpenAI 兼容接口）
+    deepseek_base_url: str = "https://api.deepseek.com"
+    # DeepSeek 默认模型（支持 deepseek-chat / deepseek-reasoner）
+    deepseek_model: str = "deepseek-chat"
+    # 兼容字段：若未单独设置 OPENROUTER_API_KEY，则自动继承 DEEPSEEK_API_KEY
+    openrouter_api_key: Optional[str] = None
+    # Google API密钥（可选，仅启用 Gemini 多模态审查时需要）
+    google_api_key: Optional[str] = None
     # ElevenLabs API密钥（可选，用于ElevenLabs语音合成，仅当tts_provider为elevenlabs时需要）
     elevenlabs_api_key: Optional[str] = None
     # OpenAI API密钥（可选，用于OpenAI语音合成，仅当tts_provider为openai时需要）
@@ -28,15 +34,14 @@ class Settings(BaseSettings):
     # Azure Speech 服务区域（可选，当前 edge provider 不需要；仅保留历史兼容）
     azure_service_region: Optional[str] = None
 
-    # ========== OpenRouter 配置区 ==========
-    # OpenRouter API的基础请求地址（默认值固定，无需修改）
-    openrouter_base_url: str = "https://api.jiekou.ai/openai"
+    # ========== LLM 接口与模型配置区（默认统一使用 DeepSeek） ==========
+    # LLM OpenAI 兼容端点基础地址（默认指向 DeepSeek 官方接口）
+    openrouter_base_url: str = "https://api.deepseek.com"
 
-    # ========== 模型选择配置区（OpenRouter 模型ID） ==========
-    # 推理模型（用于概念解释、动画规划等逻辑推理任务，默认使用deepseek-v3.2）
-    reasoning_model: str = "gemini-3.1-pro-preview"
-    # 多模态模型（用于生成旁白脚本，支持图文理解，默认使用google/gemini-2.5-pro）
-    multimodal_model: str = "gemini-3.1-pro-preview"
+    # 推理模型（所有核心 Agent：概念解析、脚本/轨迹规划、布局协商、Manim 代码生成与修复）
+    reasoning_model: str = "deepseek-chat"
+    # 多模态/旁白模型（默认同步使用 deepseek-chat）
+    multimodal_model: str = "deepseek-chat"
 
     # ========== TTS（语音合成）提供商选择 ==========
     # 语音服务商选择（支持"elevenlabs"、"openai"、"edge"、"coqui"；edge 为免费在线 TTS）
@@ -173,6 +178,8 @@ class Settings(BaseSettings):
     # ========== 时空防遮挡 4-Agent 预设与自校准修复配置 (AlgoPace v0.3) ==========
     # 是否启用 Agent 2 神经-符号时空布局预设（Zone 分区 + 区间槽位调度 + 约束求解 + 运动走廊）
     spatiotemporal_layout_enabled: bool = True
+    # 是否让 Agent 1 / Agent 2 / Agent 4 在运行时启用配置的 LLM（如 DeepSeek）
+    spatiotemporal_use_llm: bool = True
     # 是否启用 Agent 4 无渲染时空干跑检测与四级自校准修复闭环
     occlusion_repair_enabled: bool = True
     # Agent 4 自校准修复最大迭代轮数
@@ -234,12 +241,12 @@ class Settings(BaseSettings):
     animation_enable_simplification: bool = True
 
     # ========== 编辑 Agent 配置（修改 pipeline，用于根据用户指令修改 Manim/SRT） ==========
-    # 编辑步骤使用的模型（为空时使用 reasoning_model）
-    edit_model: Optional[str] = "MiniMax-M2.7-highspeed"
-    # 编辑步骤使用的 OpenRouter API Key（为空时使用全局 openrouter_api_key）
+    # 编辑步骤使用的模型（为空时自动继承 reasoning_model，默认 deepseek-chat）
+    edit_model: Optional[str] = None
+    # 编辑步骤使用的 API Key（为空时自动继承全局 openrouter_api_key / deepseek_api_key）
     edit_openrouter_api_key: Optional[str] = None
-    # 编辑步骤使用的 OpenRouter Base URL（为空时使用全局 openrouter_base_url）
-    edit_openrouter_base_url: Optional[str] = "https://api.minimaxi.com/v1"
+    # 编辑步骤使用的 Base URL（为空时自动继承全局 openrouter_base_url）
+    edit_openrouter_base_url: Optional[str] = None
     # 编辑步骤的随机性（默认 0.3，偏保守）
     edit_temperature: float = 0.3
     # 编辑步骤的最大输出 token 数
@@ -337,6 +344,21 @@ class Settings(BaseSettings):
     # ========== 语言配置 ==========
     # 目标语言（支持English、Chinese、Spanish、Vietnamese，默认English）
     target_language: str = "English"  # Supported: English, Chinese, Spanish, Vietnamese
+
+    @model_validator(mode="after")
+    def _sync_deepseek_credentials(self):
+        """Ensure DEEPSEEK_API_KEY seamlessly populates the shared Agent LLM fields."""
+        if self.deepseek_api_key and not self.openrouter_api_key:
+            self.openrouter_api_key = self.deepseek_api_key
+        elif self.openrouter_api_key and not self.deepseek_api_key:
+            self.deepseek_api_key = self.openrouter_api_key
+        if not self.openrouter_base_url:
+            self.openrouter_base_url = self.deepseek_base_url
+        if not self.reasoning_model:
+            self.reasoning_model = self.deepseek_model
+        if not self.multimodal_model:
+            self.multimodal_model = self.deepseek_model
+        return self
 
     # ========== 自定义配置校验器 ==========
     @validator("tts_provider")

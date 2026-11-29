@@ -130,11 +130,12 @@ class ManimAgent(BaseAgent):
                     subtitle_safe_zone_height=float(getattr(settings, "subtitle_safe_zone_units", 0.72)),
                     min_readable_font_size=float(getattr(self.config, "occlusion_min_readable_font_size", 16.0)),
                 )
+                st_use_llm = bool(getattr(settings, "spatiotemporal_use_llm", True) and api_key)
                 self.script_planner = ScriptPlannerAgent(
                     api_key=api_key,
                     base_url=base_url,
                     model=model,
-                    use_llm=False,  # Deterministic tracked trace + canonical fallback avoids extra latency
+                    use_llm=st_use_llm,
                 )
                 self.layout_presetter = LayoutPresetAgent(
                     api_key=api_key,
@@ -142,7 +143,7 @@ class ManimAgent(BaseAgent):
                     model=model,
                     tokens=self._spatiotemporal_tokens,
                     enable_manim_probe=True,
-                    use_llm=False,
+                    use_llm=st_use_llm,
                 )
                 self.occlusion_guard = OcclusionGuardAgent(
                     preset_agent=self.layout_presetter,
