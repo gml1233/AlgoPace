@@ -21,6 +21,7 @@ from .algorithm_models import (
 )
 from .script_planner_agent import ScriptPlannerAgent
 from .layout_preset_agent import LayoutPresetAgent
+from .lecture_codegen_agent import LectureCodegenAgent
 from .occlusion_guard_agent import OcclusionGuardAgent
 
 __all__ = [
@@ -45,5 +46,6 @@ __all__ = [
     'AlgorithmExplanationTable',
     'ScriptPlannerAgent',
     'LayoutPresetAgent',
+    'LectureCodegenAgent',
     'OcclusionGuardAgent',
 ]

@@ -148,7 +148,7 @@ class ScriptBeat(BaseModel):
 
     beat_index: int
     beat_id: str
-    phase: str  # A_OPENING | B_INIT | C_MAIN_TRACE | D_COMPLETION | E_COMPLEXITY
+    phase: str  # A_OPENING | A_ANALOGY | B_STRUCT | B_INIT | C_MAIN_TRACE | D_COMPLETION | E_COMPLEXITY
     narration: str
     caption_text: str = ""
     active_entity_ids: List[str] = Field(default_factory=list)
@@ -156,6 +156,9 @@ class ScriptBeat(BaseModel):
     removed_entity_ids: List[str] = Field(default_factory=list)
     trace_step_indices: List[int] = Field(default_factory=list)
     highlight_code_line: Optional[int] = None
+    highlight_secondary_lines: List[int] = Field(default_factory=list)
+    variable_updates: Dict[str, str] = Field(default_factory=dict)
+    spoken_segments: List[str] = Field(default_factory=list)
     visual_intent: str = ""
     duration_hint: float = 3.0
 
@@ -172,6 +175,17 @@ class AlgorithmScriptPlan(BaseModel):
     motions: List[MotionActionSpec] = Field(default_factory=list)
     pseudocode_lines: List[str] = Field(default_factory=list)
     complexity_summary: str = ""
+    # Generic 5-phase codetest-grade lecture blueprint fields (populated when source_code or lecture_mode=True)
+    lecture_mode: bool = False
+    source_code: str = ""
+    source_language: str = "cpp"
+    analogy_title: str = ""
+    analogy_bullets: List[str] = Field(default_factory=list)
+    struct_code_lines: List[str] = Field(default_factory=list)
+    struct_field_explanations: List[Dict[str, str]] = Field(default_factory=list)
+    walkthrough_code_lines: List[str] = Field(default_factory=list)
+    tracked_variables: List[str] = Field(default_factory=list)
+    complexity_bullets: List[str] = Field(default_factory=list)
 
 
 class BBox(BaseModel):
@@ -416,6 +430,9 @@ class ViolationType(str, Enum):
     CORRIDOR_BREACH = "corridor_breach"
     READABILITY_SHRINK = "readability_shrink"
     CROWDING_MARGIN = "crowding_margin"
+    INTRA_ENTITY_TEXT_OVERLAP = "intra_entity_text_overlap"
+    FONT_GLYPH_INCOMPATIBLE = "font_glyph_incompatible"
+    TTS_PACING_REDUNDANCY = "tts_pacing_redundancy"
 
 
 class RootCauseClass(str, Enum):
@@ -423,6 +440,8 @@ class RootCauseClass(str, Enum):
     TRAJECTORY_COLLISION = "trajectory_collision"       # -> Tier 2: Reshape corridor/trajectory
     CODE_CONTRACT_VIOLATION = "code_contract_violation" # -> Tier 3: ID-grounded surgical patch
     CAPACITY_OVERFLOW_UNSAT = "capacity_overflow_unsat" # -> Tier 4: Cross-agent content fallback
+    INTRA_PANEL_LAYOUT_BUG = "intra_panel_layout_bug"   # -> Tier 3: Intra-group spacing/blank-line repair
+    FONT_OR_TEXT_DEFECT = "font_or_text_defect"         # -> Tier 3: Font fallback / text sanitization repair
 
 
 class OcclusionViolation(BaseModel):

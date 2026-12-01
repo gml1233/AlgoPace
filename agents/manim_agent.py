@@ -126,9 +126,18 @@ class ManimAgent(BaseAgent):
                 from agents.layout_preset_agent import LayoutPresetAgent
                 from agents.occlusion_guard_agent import OcclusionGuardAgent
 
+                is_zh_default = True
                 self._spatiotemporal_tokens = DesignTokens(
-                    subtitle_safe_zone_height=float(getattr(settings, "subtitle_safe_zone_units", 0.72)),
-                    min_readable_font_size=float(getattr(self.config, "occlusion_min_readable_font_size", 16.0)),
+                    subtitle_safe_zone_height=max(
+                        1.35 if is_zh_default else 0.72,
+                        float(getattr(settings, "subtitle_safe_zone_units", 0.72)),
+                    ),
+                    top_banner_right_reserve=1.60,
+                    aux_panel_side="left",
+                    min_readable_font_size=min(
+                        12.0,
+                        float(getattr(self.config, "occlusion_min_readable_font_size", 16.0)),
+                    ),
                 )
                 st_use_llm = bool(getattr(settings, "spatiotemporal_use_llm", True) and api_key)
                 self.script_planner = ScriptPlannerAgent(
@@ -2781,9 +2790,14 @@ the family base-class helpers instead of manually drawing Square/Rectangle/Arrow
             self._latest_occlusion_reports = []
             if self.script_planner is not None and self.layout_presetter is not None:
                 try:
+                    src_code = getattr(analysis_table, "source_code", None) if analysis_table is not None else None
+                    if not src_code and analysis_table is not None:
+                        src_code = getattr(analysis_table, "code", None)
                     self._latest_script_plan = self.script_planner.execute(
                         algorithm_name=concept_analysis.main_concept,
                         target_language=target_language,
+                        source_code=src_code,
+                        lecture_mode=bool(src_code),
                     )
                     self._latest_layout_contract = self.layout_presetter.execute(
                         plan=self._latest_script_plan,

@@ -61,10 +61,12 @@ class OcclusionRepairEngine:
         preset_agent: LayoutPresetAgent,
         max_rounds: int = 3,
         llm_surgical_patcher: Optional[Callable[[str, List[OcclusionViolation]], str]] = None,
+        auto_calibrate_proportions: bool = False,
     ) -> None:
         self.preset_agent = preset_agent
         self.max_rounds = max_rounds
         self.llm_surgical_patcher = llm_surgical_patcher
+        self.auto_calibrate_proportions = auto_calibrate_proportions
 
     # ------------------------------------------------------------------
     # Tier 1: Real-size feedback -> global incremental constraint re-solve
@@ -184,11 +186,21 @@ class OcclusionRepairEngine:
         code_violations = [
             v
             for v in report.violations
-            if v.violation_type == ViolationType.LIFECYCLE_RESIDUE
-            or v.cause_class == RootCauseClass.CODE_CONTRACT_VIOLATION
+            if v.violation_type
+            in {
+                ViolationType.LIFECYCLE_RESIDUE,
+                ViolationType.FONT_GLYPH_INCOMPATIBLE,
+                ViolationType.INTRA_ENTITY_TEXT_OVERLAP,
+            }
+            or v.cause_class
+            in {
+                RootCauseClass.CODE_CONTRACT_VIOLATION,
+                RootCauseClass.FONT_OR_TEXT_DEFECT,
+                RootCauseClass.INTRA_PANEL_LAYOUT_BUG,
+            }
         ]
         if not code_violations:
-            return contract, code, False, "No code-level/lifecycle violations present"
+            return contract, code, False, "No code-level/lifecycle/font/intra-panel violations present"
 
         patched_code = code
         applied_notes: List[str] = []
@@ -196,7 +208,6 @@ class OcclusionRepairEngine:
         # Deterministic Rule 3a: Inject missing `self.evict_entity(stale_id)` before colliding Beat
         for v in code_violations:
             if v.violation_type == ViolationType.LIFECYCLE_RESIDUE:
-                # Determine which entity entered earlier (the stale occupant to evict)
                 pa = contract.entity_placements.get(v.entity_a)
                 pb = contract.entity_placements.get(v.entity_b)
                 stale_id = v.entity_a
@@ -220,7 +231,77 @@ class OcclusionRepairEngine:
                         )
                         applied_notes.append(f"Inserted eviction of '{stale_id}' at {v.beat_id}")
 
-        # Optional Rule 3b: Delegate complex non-eviction code violations to localized LLM patcher
+        # Deterministic Rule 3c: Auto-repair ASCII-only monospace font used on CJK text (eliminates tofu boxes!)
+        font_violations = [v for v in code_violations if v.violation_type == ViolationType.FONT_GLYPH_INCOMPATIBLE]
+        if font_violations:
+            bad_fonts = sorted(
+                {
+                    v.entity_b.split(":", 1)[1].strip()
+                    for v in font_violations
+                    if isinstance(v.entity_b, str) and v.entity_b.startswith("FONT:")
+                }
+            ) or ["Consolas", "Courier New", "Courier"]
+            font_changed = False
+            for bf in bad_fonts:
+                pat = re.compile(rf"""(font\s*=\s*)(["']){re.escape(bf)}\2""", flags=re.IGNORECASE)
+                new_code, n_sub = pat.subn(r'\1"Microsoft YaHei"', patched_code)
+                if n_sub > 0:
+                    patched_code = new_code
+                    font_changed = True
+                    applied_notes.append(
+                        f"Replaced ASCII-only font '{bf}' with CJK-safe 'Microsoft YaHei' ({n_sub} call(s))"
+                    )
+            if not font_changed:
+                # Fallback: replace any bare ASCII monospace string literal assigned to font variable
+                pat_any = re.compile(r"""(["'])(Consolas|Courier New|Courier|Monaco|Menlo)\1""", flags=re.IGNORECASE)
+                new_code, n_sub = pat_any.subn('"Microsoft YaHei"', patched_code)
+                if n_sub > 0:
+                    patched_code = new_code
+                    applied_notes.append(f"Replaced ASCII-only monospace font literal(s) with 'Microsoft YaHei' ({n_sub})")
+
+        # Deterministic Rule 3d: Auto-repair intra-entity text-line overlap (e.g. blank-line Text(" ") collapse
+        # or overly tight VGroup.arrange(DOWN, buff=...))
+        intra_violations = [v for v in code_violations if v.violation_type == ViolationType.INTRA_ENTITY_TEXT_OVERLAP]
+        if intra_violations:
+            # 1. Replace zero-height blank Text("") / Text(" ") calls with fixed-height invisible Rectangle spacer
+            blank_text_pat = re.compile(r"""Text\(\s*(["'])\s*\1[^)]*\)""")
+            new_code, n_blank = blank_text_pat.subn(
+                "Rectangle(width=0.1, height=0.18, stroke_opacity=0.0, fill_opacity=0.0)",
+                patched_code,
+            )
+            if n_blank > 0:
+                patched_code = new_code
+                applied_notes.append(f"Replaced {n_blank} zero-height blank Text() call(s) with fixed-height spacer Rectangle")
+
+            # 2. Replace dynamic blank-line fallback `else " "` in Text(...) loops with non-empty spacer fallback
+            blank_ternary_pat = re.compile(r"""(if\s+\w+\s+else\s+)(["'])\s*\2""")
+            new_code, n_tern = blank_ternary_pat.subn(r'\1"."', patched_code)
+            if n_tern > 0:
+                patched_code = new_code
+                applied_notes.append(f"Patched {n_tern} zero-height blank-string fallback(s) in text layout")
+
+            # 3. Strip pure empty-string elements `""` inside multi-line code list literals that collapse VGroup.arrange
+            empty_list_item_pat = re.compile(r"""^\s*(["'])\s*\1\s*,\s*$""", flags=re.MULTILINE)
+            new_code, n_empty_item = empty_list_item_pat.subn("", patched_code)
+            if n_empty_item > 0:
+                patched_code = new_code
+                applied_notes.append(f"Removed {n_empty_item} zero-height empty string entry(s) from code list")
+
+            # 4. Gently increase tight vertical arrange(DOWN, ..., buff=...) when buff < 0.10
+            def _bump_buff(m: re.Match) -> str:
+                val = float(m.group(2))
+                if val < 0.12:
+                    bumped = round(min(0.18, val + 0.08), 3)
+                    return f"{m.group(1)}{bumped}"
+                return m.group(0)
+
+            arrange_buff_pat = re.compile(r"""(\.arrange\(\s*DOWN[^)]*buff\s*=\s*)(-?\d*\.?\d+)""")
+            new_code = arrange_buff_pat.sub(_bump_buff, patched_code)
+            if new_code != patched_code:
+                patched_code = new_code
+                applied_notes.append("Increased vertical VGroup.arrange(DOWN, buff=...) spacing to eliminate intra-panel line overlap")
+
+        # Optional Rule 3b: Delegate remaining complex non-eviction code violations to localized LLM patcher
         if not applied_notes and self.llm_surgical_patcher is not None:
             candidate = self.llm_surgical_patcher(patched_code, code_violations)
             if candidate and candidate != patched_code:
@@ -297,6 +378,60 @@ class OcclusionRepairEngine:
             return new_contract, code, False, suggestions
         return new_contract, updated_code, True, suggestions
 
+    def _try_proportions_calibration(
+        self,
+        plan: AlgorithmScriptPlan,
+        contract: LayoutContract,
+        code: str,
+        report: DetectionReport,
+        detect_fn: Callable[[str, LayoutContract], DetectionReport],
+    ) -> Tuple[LayoutContract, str, DetectionReport, Optional[RepairAction]]:
+        """Optional 0-LLM Tier-1 proportions calibration when measured Manim sizes
+        differ substantially (>20%) from pre-code estimates despite 0 collisions."""
+        canonical_ids = {e.entity_id for e in plan.entities}
+        canonical_measured = {
+            eid: sz for eid, sz in (report.measured_sizes or {}).items() if eid in canonical_ids
+        }
+        if not canonical_measured:
+            return contract, code, report, None
+
+        drift_detected = False
+        for eid, (mw, mh) in canonical_measured.items():
+            pl = contract.entity_placements.get(eid)
+            if pl and pl.intrinsic_width > 0.1 and pl.intrinsic_height > 0.1:
+                wr = mw / pl.intrinsic_width
+                hr = mh / pl.intrinsic_height
+                if wr > 1.20 or wr < 0.80 or hr > 1.20 or hr < 0.80:
+                    drift_detected = True
+                    break
+        if not drift_detected:
+            return contract, code, report, None
+
+        cal_contract = self.preset_agent.execute(
+            plan=plan,
+            measured_sizes=canonical_measured,
+            previous_contract=None,
+        )
+        if not cal_contract.satisfiable:
+            return contract, code, report, None
+        cal_code, replaced = update_layout_contract_in_code(code, cal_contract)
+        if not replaced:
+            return contract, code, report, None
+        cal_report = detect_fn(cal_code, cal_contract)
+        if cal_report.passed and cal_report.spatial_quality_score >= report.spatial_quality_score:
+            action = RepairAction(
+                round_index=0,
+                tier=1,
+                strategy="tier1_proportions_calibration",
+                target_ids=sorted(canonical_measured.keys()),
+                accepted=True,
+                details="Auto-calibrated zone proportions using true measured Manim Mobject sizes (0 LLM calls)",
+                score_before=report.spatial_quality_score,
+                score_after=cal_report.spatial_quality_score,
+            )
+            return cal_contract, cal_code, cal_report, action
+        return contract, code, report, None
+
     # ------------------------------------------------------------------
     # Full Closed-Loop Monotonic Self-Calibrating Repair Driver
     # ------------------------------------------------------------------
@@ -309,22 +444,32 @@ class OcclusionRepairEngine:
     ) -> RepairReport:
         initial_report = detect_fn(code, contract)
         if initial_report.passed:
+            final_contract, final_code, final_report = contract, code, initial_report
+            actions: List[RepairAction] = []
+            tiers_used: List[int] = []
+            if self.auto_calibrate_proportions:
+                final_contract, final_code, final_report, cal_act = self._try_proportions_calibration(
+                    plan, contract, code, initial_report, detect_fn
+                )
+                if cal_act is not None:
+                    actions.append(cal_act)
+                    tiers_used.append(1)
             return RepairReport(
                 converged=True,
                 rounds_executed=0,
-                tiers_used=[],
-                actions=[],
+                tiers_used=tiers_used,
+                actions=actions,
                 initial_report=initial_report,
-                final_report=initial_report,
-                updated_contract=contract,
-                updated_code=code,
+                final_report=final_report,
+                updated_contract=final_contract,
+                updated_code=final_code,
             )
 
         cur_contract = contract
         cur_code = code
         cur_report = initial_report
-        actions: List[RepairAction] = []
-        tiers_used: List[int] = []
+        actions = []
+        tiers_used = []
         fallback_suggestions: List[str] = []
 
         for round_idx in range(1, self.max_rounds + 1):
@@ -334,7 +479,18 @@ class OcclusionRepairEngine:
             # Determine ordered escalation tiers for current remaining violations
             has_motion = any(v.is_in_motion or v.violation_type == ViolationType.IN_MOTION_COLLISION for v in cur_report.violations)
             has_code = any(
-                v.violation_type == ViolationType.LIFECYCLE_RESIDUE or v.cause_class == RootCauseClass.CODE_CONTRACT_VIOLATION
+                v.violation_type
+                in {
+                    ViolationType.LIFECYCLE_RESIDUE,
+                    ViolationType.FONT_GLYPH_INCOMPATIBLE,
+                    ViolationType.INTRA_ENTITY_TEXT_OVERLAP,
+                }
+                or v.cause_class
+                in {
+                    RootCauseClass.CODE_CONTRACT_VIOLATION,
+                    RootCauseClass.FONT_OR_TEXT_DEFECT,
+                    RootCauseClass.INTRA_PANEL_LAYOUT_BUG,
+                }
                 for v in cur_report.violations
             )
             has_drift = any(v.cause_class == RootCauseClass.SIZE_ESTIMATION_DRIFT for v in cur_report.violations)

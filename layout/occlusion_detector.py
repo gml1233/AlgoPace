@@ -29,6 +29,7 @@ from layout.models import (
     ViolationSeverity,
     ViolationType,
 )
+from layout.narration_support import contains_cjk, is_ascii_only_font
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ class SceneObjectSnapshot:
     is_line_or_curve: bool = False
     z_index: float = 0.0
     is_submobject: bool = False
+    font_name: Optional[str] = None
+    raw_text: Optional[str] = None
 
 
 @dataclass
@@ -62,6 +65,8 @@ class SceneFrameSnapshot:
     objects: List[SceneObjectSnapshot] = field(default_factory=list)
     active_motion_participants: Set[str] = field(default_factory=set)
     active_corridor_id: Optional[str] = None
+    # Per mounted container `entity_id`, all leaf Text descendants for intra-entity overlap & font/CJK auditing
+    intra_text_groups: Dict[str, List[SceneObjectSnapshot]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +490,98 @@ class SpatiotemporalOcclusionDetector:
                         )
                     )
 
+            # 5. Intra-Entity Text-Line Overlap Check & Font-CJK Glyph Compatibility Check (steady states)
+            #    Closes two classic blind spots of inter-object AABB detectors:
+            #      (a) Blank-line / broken-arrangement text collapse INSIDE a code/info VGroup;
+            #      (b) CJK glyphs rendered with ASCII-only monospace fonts (e.g. Consolas -> tofu boxes).
+            if not is_motion:
+                # 5a. Check top-level Text objects for font-CJK incompatibility
+                for obj in top_objects:
+                    if obj.raw_text and obj.font_name and contains_cjk(obj.raw_text) and is_ascii_only_font(obj.font_name):
+                        violations.append(
+                            OcclusionViolation(
+                                beat_index=frame.beat_index,
+                                beat_id=frame.beat_id,
+                                alpha=frame.alpha,
+                                is_in_motion=False,
+                                entity_a=obj.entity_id,
+                                entity_b=f"FONT:{obj.font_name}",
+                                violation_type=ViolationType.FONT_GLYPH_INCOMPATIBLE,
+                                severity=ViolationSeverity.FATAL,
+                                zone_a=obj.zone_id,
+                                measured_bbox_a=obj.bbox,
+                                cause_class=RootCauseClass.FONT_OR_TEXT_DEFECT,
+                                message=(
+                                    f"Font glyph defect in '{obj.entity_id}': CJK text '{obj.raw_text[:20]}' "
+                                    f"uses ASCII-only font '{obj.font_name}' (renders tofu boxes)"
+                                ),
+                            )
+                        )
+
+                # 5b. Check descendant sibling Text lines INSIDE every mounted VGroup container
+                for parent_eid, text_lines in frame.intra_text_groups.items():
+                    for tl in text_lines:
+                        if tl.raw_text and tl.font_name and contains_cjk(tl.raw_text) and is_ascii_only_font(tl.font_name):
+                            violations.append(
+                                OcclusionViolation(
+                                    beat_index=frame.beat_index,
+                                    beat_id=frame.beat_id,
+                                    alpha=frame.alpha,
+                                    is_in_motion=False,
+                                    entity_a=parent_eid,
+                                    entity_b=f"FONT:{tl.font_name}",
+                                    violation_type=ViolationType.FONT_GLYPH_INCOMPATIBLE,
+                                    severity=ViolationSeverity.FATAL,
+                                    zone_a=tl.zone_id,
+                                    measured_bbox_a=tl.bbox,
+                                    cause_class=RootCauseClass.FONT_OR_TEXT_DEFECT,
+                                    message=(
+                                        f"Font glyph defect inside '{parent_eid}': CJK text '{tl.raw_text[:20]}' "
+                                        f"uses ASCII-only font '{tl.font_name}' (renders tofu boxes)"
+                                    ),
+                                )
+                            )
+                    m_lines = len(text_lines)
+                    for li in range(m_lines):
+                        for lj in range(li + 1, m_lines):
+                            ta, tb = text_lines[li], text_lines[lj]
+                            _, _, area = _aabb_overlap(ta.bbox, tb.bbox)
+                            if area <= 0.003:
+                                continue
+                            cov_a = area / max(ta.bbox.area, 1e-6)
+                            cov_b = area / max(tb.bbox.area, 1e-6)
+                            max_cov = max(cov_a, cov_b)
+                            if max_cov <= 0.10:
+                                continue
+                            msv_dx, msv_dy = _minimum_separation_vector(ta.bbox, tb.bbox)
+                            snip_a = (ta.raw_text or ta.entity_id)[:18]
+                            snip_b = (tb.raw_text or tb.entity_id)[:18]
+                            violations.append(
+                                OcclusionViolation(
+                                    beat_index=frame.beat_index,
+                                    beat_id=frame.beat_id,
+                                    alpha=frame.alpha,
+                                    is_in_motion=False,
+                                    entity_a=parent_eid,
+                                    entity_b=f"{parent_eid}__intra_line",
+                                    violation_type=ViolationType.INTRA_ENTITY_TEXT_OVERLAP,
+                                    severity=ViolationSeverity.FATAL,
+                                    overlap_area=round(area, 4),
+                                    coverage_a=round(cov_a, 4),
+                                    coverage_b=round(cov_b, 4),
+                                    msv_dx=round(msv_dx, 4),
+                                    msv_dy=round(msv_dy, 4),
+                                    zone_a=ta.zone_id,
+                                    measured_bbox_a=ta.bbox,
+                                    measured_bbox_b=tb.bbox,
+                                    cause_class=RootCauseClass.INTRA_PANEL_LAYOUT_BUG,
+                                    message=(
+                                        f"Intra-entity text overlap inside '{parent_eid}' at {frame.beat_id}: "
+                                        f"'{snip_a}' overlaps '{snip_b}' (cov={max_cov:.1%}, area={area:.3f})"
+                                    ),
+                                )
+                            )
+
         # Deduplicate identical (beat, pair, type) across multiple alphas by keeping worst overlap
         dedup: Dict[Tuple[int, str, str, ViolationType], OcclusionViolation] = {}
         for v in violations:
@@ -579,6 +676,13 @@ class DryRunSceneProber:
             except Exception:
                 polyline = []
 
+        font_name = getattr(mobj, "_algopace_font", None) or getattr(mobj, "font", None)
+        raw_text = (
+            getattr(mobj, "_algopace_raw_text", None)
+            or getattr(mobj, "original_text", None)
+            or (getattr(mobj, "text", None) if cls_name == "Text" else None)
+        )
+
         return SceneObjectSnapshot(
             entity_id=eid,
             bbox=BBox(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max),
@@ -593,7 +697,43 @@ class DryRunSceneProber:
             is_line_or_curve=is_line_or_curve,
             z_index=float(getattr(mobj, "z_index", 0.0)),
             is_submobject=bool(meta.get("is_submobject", False)),
+            font_name=str(font_name) if font_name else None,
+            raw_text=str(raw_text) if raw_text is not None else None,
         )
+
+    @classmethod
+    def _extract_text_descendants(
+        cls,
+        root_mobj: Any,
+        parent_eid: str,
+        zone_id: Optional[str],
+    ) -> List[SceneObjectSnapshot]:
+        """Collect distinct leaf `Text` mobjects inside a container `VGroup` without
+        descending into individual character glyph strokes (zero kerning FPs)."""
+        found: List[SceneObjectSnapshot] = []
+        submobs = list(getattr(root_mobj, "submobjects", []) or [])
+        if not submobs or type(root_mobj).__name__ == "Text":
+            return found
+
+        stack = list(reversed(submobs))
+        line_idx = 0
+        while stack:
+            node = stack.pop()
+            is_text = type(node).__name__ == "Text" or bool(getattr(node, "_algopace_text_line", False))
+            if is_text:
+                snap = cls._extract_mobject_snapshot(node, line_idx)
+                if snap is not None and snap.bbox.area > 1e-5:
+                    snap.entity_id = f"{parent_eid}__text_{line_idx}"
+                    snap.parent_id = parent_eid
+                    snap.zone_id = snap.zone_id or zone_id
+                    found.append(snap)
+                    line_idx += 1
+                # Do NOT descend into character glyph curves of this Text object
+                continue
+            children = getattr(node, "submobjects", None)
+            if children:
+                stack.extend(reversed(children))
+        return found
 
     def _capture_scene_frame(
         self,
@@ -605,6 +745,7 @@ class DryRunSceneProber:
         moving_mobjects: Optional[Sequence[Any]] = None,
     ) -> SceneFrameSnapshot:
         objects: List[SceneObjectSnapshot] = []
+        intra_text_groups: Dict[str, List[SceneObjectSnapshot]] = {}
         seen_ids: Set[int] = set()
 
         # Prefer top-level scene mobjects (which carry registered entity metadata)
@@ -615,6 +756,10 @@ class DryRunSceneProber:
             snap = self._extract_mobject_snapshot(mobj, idx)
             if snap is not None:
                 objects.append(snap)
+                if abs(alpha - 1.0) < 1e-6:
+                    text_desc = self._extract_text_descendants(mobj, snap.entity_id, snap.zone_id)
+                    if text_desc:
+                        intra_text_groups[snap.entity_id] = text_desc
 
         # During in-motion frames (0 < alpha < 1), also capture tight snapshots of any
         # moving submobject (e.g., an individual array cell travelling along a swap arc)
@@ -648,6 +793,7 @@ class DryRunSceneProber:
             alpha=alpha,
             objects=objects,
             active_motion_participants=set(active_participants or set()),
+            intra_text_groups=intra_text_groups,
         )
 
     def probe_scene_code(

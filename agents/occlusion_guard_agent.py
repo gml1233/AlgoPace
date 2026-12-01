@@ -50,6 +50,7 @@ class OcclusionGuardAgent(BaseAgent):
         base_url: Optional[str] = None,
         model: Optional[str] = None,
         use_llm_patcher: bool = False,
+        auto_calibrate_proportions: bool = False,
     ) -> None:
         self.tokens = tokens or DesignTokens()
         self.preset_agent = preset_agent or LayoutPresetAgent(tokens=self.tokens)
@@ -67,6 +68,7 @@ class OcclusionGuardAgent(BaseAgent):
             preset_agent=self.preset_agent,
             max_rounds=max_repair_rounds,
             llm_surgical_patcher=self._llm_patch if self.use_llm_patcher else None,
+            auto_calibrate_proportions=auto_calibrate_proportions,
         )
 
     def _llm_patch(self, code: str, violations: List[OcclusionViolation]) -> str:

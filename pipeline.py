@@ -1641,3 +1641,101 @@ class Pipeline:
             # 清理过程中发生异常不中断流水线，记录错误日志
             self.logger.error(f"Error during cleanup: {e}")
             # Don't raise - cleanup errors shouldn't fail the pipeline（清理错误不应该导致流水线失败）
+
+    def run_spatiotemporal_lecture(
+        self,
+        algorithm_name: str,
+        source_code: str,
+        target_language: str = "Chinese",
+        class_name: str = "AlgoPaceLectureScene",
+        render_video: bool = True,
+        render_quality: Optional[str] = None,
+        use_llm: bool = True,
+        max_repair_rounds: int = 3,
+    ) -> Dict[str, Any]:
+        """Pure end-to-end 4-Agent Spatiotemporal `codetest`-grade Lecture Pipeline.
+
+        Runs 100% through project agents without hand-authored single-algorithm templates:
+          Agent 1 (ScriptPlannerAgent)  -> Tracked trace + 5-phase source-grounded script
+          Agent 2 (LayoutPresetAgent)   -> Disjoint Zones (y >= -2.65, clear of logo, code-left)
+          Agent 3 (LectureCodegenAgent) -> Locked VoiceoverScene + EdgeTTS + CodePointerController
+          Agent 4 (OcclusionGuardAgent) -> Inter-zone + intra-entity text + font/CJK + in-motion
+                                           probing + 4-tier self-calibrating repair + Tier-1 calibration
+          Optional Render + Compositor  -> Manim MP4 + EdgeTTS audio + hard-burned 2-line subtitles
+        """
+        from layout.pipeline_orchestrator import SpatiotemporalOcclusionPipeline
+
+        t0 = time.time()
+        orchestrator = SpatiotemporalOcclusionPipeline(
+            api_key=settings.deepseek_api_key or settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+            model=settings.reasoning_model,
+            use_llm=use_llm,
+            enable_manim_probe=True,
+            max_repair_rounds=max_repair_rounds,
+            output_dir=settings.output_dir,
+            lecture_mode=True,
+            auto_calibrate_proportions=True,
+        )
+
+        out = orchestrator.run(
+            algorithm_name=algorithm_name,
+            target_language=target_language,
+            source_code=source_code,
+            lecture_mode=True,
+            class_name=class_name,
+            use_voiceover=True,
+        )
+
+        scene_dir = settings.output_dir / "spatiotemporal_lectures"
+        scene_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = "".join(c if c.isalnum() else "_" for c in algorithm_name.lower()).strip("_")[:40] or "lecture"
+        scene_file = scene_dir / f"{safe_stem}_scene.py"
+        scene_file.write_text(out.final_code, encoding="utf-8")
+
+        result: Dict[str, Any] = {
+            "success": True,
+            "algorithm_name": algorithm_name,
+            "scene_file": str(scene_file),
+            "class_name": class_name,
+            "compliance_passed": out.compliance_report.passed,
+            "compliance_issues": [
+                {"code": i.code, "severity": i.severity, "message": i.message, "line": i.line}
+                for i in out.compliance_report.issues
+            ],
+            "occlusion_converged": out.repair_report.converged,
+            "repair_rounds": out.repair_report.rounds_executed,
+            "tiers_used": out.repair_report.tiers_used,
+            "initial_spatial_score": out.repair_report.initial_report.spatial_quality_score,
+            "final_spatial_score": out.repair_report.final_report.spatial_quality_score,
+            "final_summary": out.repair_report.final_report.summary,
+            "video_path": None,
+            "elapsed_sec": round(time.time() - t0, 2),
+        }
+
+        if render_video:
+            render_res = self.manim_agent.renderer.render(
+                code=out.final_code,
+                scene_name=class_name,
+                quality=render_quality or settings.manim_quality,
+            )
+            result["render_success"] = render_res.success
+            result["render_error"] = render_res.error_message
+            if render_res.success and render_res.video_path:
+                raw_mp4 = Path(render_res.video_path)
+                srt_candidate = raw_mp4.with_suffix(".srt")
+                if srt_candidate.exists() and settings.subtitle_burn_in:
+                    comp_res = self.video_compositor.execute(
+                        video_path=str(raw_mp4),
+                        subtitle_path=str(srt_candidate),
+                        output_filename=f"{safe_stem}_final.mp4",
+                        subtitle_style_overrides={"font_name": "Microsoft YaHei", "font_size": 18, "margin_v": 14},
+                    )
+                    result["video_path"] = comp_res.output_path if comp_res.success else str(raw_mp4)
+                else:
+                    result["video_path"] = str(raw_mp4)
+            else:
+                result["success"] = False
+
+        result["elapsed_sec"] = round(time.time() - t0, 2)
+        return result

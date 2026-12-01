@@ -16,6 +16,11 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
 from layout.models import AlgorithmScriptPlan, LayoutContract
+from layout.narration_support import (
+    audit_spoken_text_redundancy,
+    contains_cjk,
+    is_ascii_only_font,
+)
 from layout.runtime import CONTRACT_END_MARKER, CONTRACT_START_MARKER
 
 
@@ -160,6 +165,67 @@ def check_contract_compliance(
                             line=node.lineno,
                         )
                     )
+
+            # Check TTS spoken text redundancy on self.speak(...) / self.voiceover(...)
+            if attr in {"speak", "voiceover"}:
+                nar_str: Optional[str] = None
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    nar_str = node.args[0].value
+                else:
+                    for kw in node.keywords:
+                        if kw.arg == "text" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            nar_str = kw.value.value
+                            break
+                if nar_str:
+                    for warn_msg in audit_spoken_text_redundancy(nar_str, max_segment_chars=140):
+                        issues.append(
+                            ComplianceIssue(
+                                code="TTS_SPOKEN_REDUNDANCY",
+                                severity="warning",
+                                message=warn_msg,
+                                line=node.lineno,
+                            )
+                        )
+
+        # Static pre-flight checks on direct Text(...) calls:
+        #   1) CJK characters inside ASCII-only monospace fonts (e.g. Consolas -> missing-glyph tofu boxes!)
+        #   2) Empty/blank Text("") / Text(" ") which has 0 height in Manim and collapses VGroup.arrange(DOWN)!
+        if isinstance(node, ast.Call):
+            fn_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            )
+            if fn_name == "Text" and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    txt_val = arg0.value
+                    if txt_val.strip() == "":
+                        issues.append(
+                            ComplianceIssue(
+                                code="ZERO_HEIGHT_BLANK_TEXT",
+                                severity="error",
+                                message="Blank `Text('')` or `Text(' ')` has 0 height in Manim and collapses `VGroup.arrange(DOWN)`; use a transparent spacer Rectangle or `build_code_walkthrough_panel(...)`.",
+                                line=node.lineno,
+                            )
+                        )
+                    font_val: Optional[str] = None
+                    for kw in node.keywords:
+                        if kw.arg == "font" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            font_val = kw.value.value
+                            break
+                    if font_val and contains_cjk(txt_val) and is_ascii_only_font(font_val):
+                        issues.append(
+                            ComplianceIssue(
+                                code="CJK_IN_ASCII_FONT",
+                                severity="error",
+                                message=(
+                                    f"CJK text '{txt_val[:20]}' rendered with ASCII-only font '{font_val}' "
+                                    "produces missing-glyph tofu squares; use 'Microsoft YaHei' or `sanitize_font_for_text(...)`."
+                                ),
+                                line=node.lineno,
+                            )
+                        )
 
     # 5. Entity & Beat coverage checks against Agent 1 plan
     if plan is not None:
