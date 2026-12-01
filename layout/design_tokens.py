@@ -22,6 +22,11 @@ class DesignTokens(BaseModel):
     # Subtitle safe zone at the bottom of the screen (hard forbidden area)
     subtitle_safe_zone_height: float = Field(default=0.72, ge=0)
 
+    # Optional reserved width on top-right of Z_TOP_BANNER for brand logo (e.g. 1.55)
+    top_banner_right_reserve: float = Field(default=0.0, ge=0)
+    # Horizontal placement of Z_AUX_PANEL relative to Z_PRIMARY ("right" default, or "left" for codetest style)
+    aux_panel_side: str = Field(default="right")
+
     # Outer viewport margins & inter-zone breathing gap
     margin_x: float = Field(default=0.35, ge=0)
     margin_y: float = Field(default=0.25, ge=0)

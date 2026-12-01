@@ -122,10 +122,11 @@ class LayoutPresetAgent(BaseAgent):
         # Infer macro topology label
         has_aux = bool(zone_map["Z_AUX_PANEL"])
         has_out = bool(zone_map["Z_OUTPUT"])
+        aux_left = str(self.tokens.aux_panel_side).lower() == "left"
         if has_aux and has_out:
-            topology = "left_main_right_aux_bottom_output"
+            topology = "left_code_right_main_bottom_output" if aux_left else "left_main_right_aux_bottom_output"
         elif has_aux:
-            topology = "left_main_right_aux"
+            topology = "left_code_right_main" if aux_left else "left_main_right_aux"
         elif has_out:
             topology = "top_main_bottom_output"
         else:
@@ -135,7 +136,10 @@ class LayoutPresetAgent(BaseAgent):
         if zone_map["Z_TOP_BANNER"] and zone_map["Z_PRIMARY"]:
             relations.append(RelationalConstraint(kind="above", source_id="Z_TOP_BANNER", target_id="Z_PRIMARY"))
         if zone_map["Z_PRIMARY"] and zone_map["Z_AUX_PANEL"]:
-            relations.append(RelationalConstraint(kind="left_of", source_id="Z_PRIMARY", target_id="Z_AUX_PANEL"))
+            if aux_left:
+                relations.append(RelationalConstraint(kind="left_of", source_id="Z_AUX_PANEL", target_id="Z_PRIMARY"))
+            else:
+                relations.append(RelationalConstraint(kind="left_of", source_id="Z_PRIMARY", target_id="Z_AUX_PANEL"))
         if zone_map["Z_PRIMARY"] and zone_map["Z_OUTPUT"]:
             relations.append(RelationalConstraint(kind="above", source_id="Z_PRIMARY", target_id="Z_OUTPUT"))
 

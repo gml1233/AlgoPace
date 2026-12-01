@@ -208,9 +208,10 @@ class SpatiotemporalConstraintSolver:
             unsat_reasons.append(
                 f"Horizontal budget UNSAT: Z_PRIMARY min_w ({pri_min_w:.2f}) > usable width {t.usable_width:.2f}"
             )
-        if active_top and top_min_w > t.usable_width + 1e-4:
+        if active_top and top_min_w > max(2.0, t.usable_width - t.top_banner_right_reserve) + 1e-4:
             unsat_reasons.append(
-                f"Top banner UNSAT: Z_TOP_BANNER min_w ({top_min_w:.2f}) > usable width {t.usable_width:.2f}"
+                f"Top banner UNSAT: Z_TOP_BANNER min_w ({top_min_w:.2f}) > usable top width "
+                f"{max(2.0, t.usable_width - t.top_banner_right_reserve):.2f}"
             )
         if active_output and out_min_w > t.usable_width + 1e-4:
             unsat_reasons.append(
@@ -264,8 +265,9 @@ class SpatiotemporalConstraintSolver:
                 return weight * ((1.0 - scale) ** 2 * 12.0 + 0.02 * abs(box_w - des_w))
 
             loss = 0.0
+            top_usable_w = max(2.0, t.usable_width - t.top_banner_right_reserve)
             if active_top:
-                loss += fit_deficit(t.usable_width, h_top, top_des_w, top_des_h, weight=2.5)
+                loss += fit_deficit(top_usable_w, h_top, top_des_w, top_des_h, weight=2.5)
             if active_primary:
                 loss += fit_deficit(w_pri, h_mid, pri_des_w, pri_des_h, weight=5.0)
             if active_aux:
@@ -315,12 +317,14 @@ class SpatiotemporalConstraintSolver:
 
         if active_top:
             cy = cursor_y_top - 0.5 * h_top
+            top_usable_w = max(2.0, t.usable_width - t.top_banner_right_reserve)
+            top_cx = t.x_min + 0.5 * top_usable_w if t.top_banner_right_reserve > 1e-4 else 0.0
             zones["Z_TOP_BANNER"] = ZoneBox(
                 zone_id="Z_TOP_BANNER",
                 role="header_and_caption",
-                cx=0.0,
+                cx=top_cx,
                 cy=cy,
-                max_w=t.usable_width,
+                max_w=top_usable_w,
                 max_h=h_top,
                 align="center",
                 allocated_entities=[e.entity_id for e in zone_assignments["Z_TOP_BANNER"]],
@@ -331,8 +335,12 @@ class SpatiotemporalConstraintSolver:
         if active_primary and active_aux:
             w_pri = avail_middle_w * ratio_p
             w_aux = avail_middle_w * (1.0 - ratio_p)
-            pri_cx = t.x_min + 0.5 * w_pri
-            aux_cx = t.x_min + w_pri + h_gap + 0.5 * w_aux
+            if str(t.aux_panel_side).lower() == "left":
+                aux_cx = t.x_min + 0.5 * w_aux
+                pri_cx = t.x_min + w_aux + h_gap + 0.5 * w_pri
+            else:
+                pri_cx = t.x_min + 0.5 * w_pri
+                aux_cx = t.x_min + w_pri + h_gap + 0.5 * w_aux
             zones["Z_PRIMARY"] = ZoneBox(
                 zone_id="Z_PRIMARY",
                 role="primary_structure",

@@ -681,9 +681,10 @@ class DryRunSceneProber:
         if scene_class_name and scene_class_name in namespace:
             target_cls = namespace[scene_class_name]
         else:
+            skip_bases = {"Scene", "VoiceoverScene", "MovingCameraScene", "ThreeDScene", "ZoomedScene", "LinearTransformationScene"}
             for obj in namespace.values():
                 if isinstance(obj, type) and issubclass(obj, Scene) and obj is not Scene:
-                    if hasattr(obj, "construct") and obj.__module__ == "__main__" or obj.__name__ != "VoiceoverScene":
+                    if obj.__name__ not in skip_bases and hasattr(obj, "construct"):
                         target_cls = obj
 
         if target_cls is None:
@@ -697,9 +698,45 @@ class DryRunSceneProber:
         captured_frames: List[SceneFrameSnapshot] = []
         play_counter = [0]
 
+        class _DryRunTracker:
+            def __init__(self, duration: float = 0.4) -> None:
+                self.duration = duration
+
+        class _DryRunVoiceoverCtx:
+            def __enter__(self) -> _DryRunTracker:
+                return _DryRunTracker(duration=0.4)
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                return False
+
+        def _iter_leaf_anims(anim_list: Sequence[Any]) -> List[Any]:
+            leaves: List[Any] = []
+            stack = list(anim_list)
+            while stack:
+                cur = stack.pop(0)
+                sub_anims = getattr(cur, "animations", None)
+                if sub_anims:
+                    stack = list(sub_anims) + stack
+                else:
+                    leaves.append(cur)
+            return leaves
+
         class _DryRunProxyScene(target_cls):  # type: ignore
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__(*args, **kwargs)
+
+            # Zero-network, zero-TTS stubs for VoiceoverScene / AlgoPaceNarrationMixin
+            def set_speech_service(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def voiceover(self, text: str = "", subcaption: Optional[str] = None, **kwargs: Any) -> _DryRunVoiceoverCtx:
+                return _DryRunVoiceoverCtx()
+
+            def add_subcaption(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def add_wrapped_subcaption(self, *args: Any, **kwargs: Any) -> None:
+                pass
 
             def _cur_beat(self) -> Tuple[int, str]:
                 b_idx = int(getattr(self, "_current_beat_index", play_counter[0]))
@@ -719,8 +756,9 @@ class DryRunSceneProber:
                             anims.append(arg.build())
                         except Exception:
                             pass
+                leaf_anims = _iter_leaf_anims(anims)
                 moving_mobs: List[Any] = []
-                for anim in anims:
+                for anim in leaf_anims:
                     # Collect tagged participants + target mobject IDs
                     p_tag = getattr(anim, "_algopace_motion_participants", None)
                     if p_tag:
@@ -747,6 +785,7 @@ class DryRunSceneProber:
                         )
                         if not in_scene_family and type(anim).__name__ not in {"FadeOut", "Uncreate", "Unwrite"}:
                             self.add(m)
+                for anim in anims:
                     try:
                         anim.begin()
                     except Exception:
@@ -772,6 +811,12 @@ class DryRunSceneProber:
                             anim.clean_up_from_scene(self)
                     except Exception:
                         pass
+                for anim in leaf_anims:
+                    if anim not in anims and type(anim).__name__ in {"FadeOut", "Uncreate", "Unwrite", "ReplacementTransform"}:
+                        try:
+                            anim.clean_up_from_scene(self)
+                        except Exception:
+                            pass
                 captured_frames.append(
                     prober._capture_scene_frame(self, b_idx, b_id, 1.0, set())
                 )

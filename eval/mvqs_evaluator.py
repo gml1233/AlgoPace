@@ -160,7 +160,7 @@ def _is_text_like(obj: SceneObjectSnapshot) -> bool:
 
 
 def _is_geometry_like(obj: SceneObjectSnapshot) -> bool:
-    return not _is_text_like(obj) and obj.role.lower() != "backdrop"
+    return not _is_text_like(obj) and obj.role.lower() not in {"backdrop", "logo"}
 
 
 def _sga_structural_filter(a: SceneObjectSnapshot, b: SceneObjectSnapshot) -> bool:
